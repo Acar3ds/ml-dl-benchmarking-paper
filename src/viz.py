@@ -1,90 +1,335 @@
-# Importar funciones de módulos externos (ajustar según nombres reales de funciones)
-from pathlib import Path
-from src import data_loader, regression, optimizer, ml_models, dl_model
-import numpy as np
-import matplotlib.pyplot as plt
+# src/viz.py
 import json
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
+
+# Paleta de colores consistente por paradigma (apta para impresión y daltonismo)
+PARADIGM_COLORS = {
+    "ML": "#1f77b4",      # Azul acero
+    "DL": "#d62728",      # Rojo carmesí
+    "Hybrid": "#2ca02c",  # Verde esmeralda
+}
+
+
+# ==============================================================================
+# SUITE DE VISUALIZACIÓN PARA EL BENCHMARK DEL PAPER (300 DPI)
+# ==============================================================================
+
+def generate_paper_figures(
+    metrics_csv: str = "results/metrics/latest_benchmark.csv",
+    preds_npz: str = "results/predictions/latest_predictions.npz",
+    out_dir: str = "results/figures",
+    show: bool = False,
+) -> list[Path]:
+    """
+    Lee los resultados consolidados del benchmark y genera 5 figuras de alta
+    resolución (300 DPI) listas para incluir en un artículo académico.
+    """
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    df_metrics = pd.read_csv(metrics_csv)
+    preds_data = np.load(preds_npz, allow_pickle=True)
+
+    saved_files = [
+        _fig1_metrics_comparison(df_metrics, out_path, show),
+        _fig2_temporal_forecast(df_metrics, preds_data, out_path, show),
+        _fig3_parity_scatter(df_metrics, preds_data, out_path, show),
+        _fig4_residuals_boxplot(df_metrics, preds_data, out_path, show),
+        _fig5_pareto_efficiency(df_metrics, out_path, show),
+    ]
+
+    print(f"\n[viz] {len(saved_files)} figuras generadas exitosamente en '{out_path}/':")
+    for f in saved_files:
+        print(f"  - {f}")
+    return saved_files
+
+
+def _fig1_metrics_comparison(df: pd.DataFrame, out_path: Path, show: bool) -> Path:
+    """Figura 1: Comparativa horizontal de Test RMSE y R² agrupada por paradigma."""
+    df_sorted = df.sort_values(by="RMSE", ascending=True).reset_index(drop=True)
+    y_pos = np.arange(len(df_sorted))
+    colors = [PARADIGM_COLORS.get(p, "#7f7f7f") for p in df_sorted["Paradigm"]]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6), sharey=True)
+
+    # Panel A: RMSE (menor es mejor)
+    bars1 = ax1.barh(y_pos, df_sorted["RMSE"], color=colors, edgecolor="black", alpha=0.88, height=0.68)
+    ax1.set_yticks(y_pos)
+    ax1.set_yticklabels(df_sorted["Model"], fontsize=10, fontweight="bold")
+    ax1.invert_yaxis()  # El mejor arriba
+    ax1.set_xlabel("Test RMSE (vehículos/hora) — menor es mejor", fontsize=10)
+    ax1.set_title("(a) Error Cuadrático Medio (RMSE)", fontsize=11, fontweight="bold")
+    ax1.grid(axis="x", linestyle="--", alpha=0.4)
+    ax1.set_xlim(0, df_sorted["RMSE"].max() * 1.18)
+
+    for bar, val in zip(bars1, df_sorted["RMSE"]):
+        ax1.text(val + 0.3, bar.get_y() + bar.get_height() / 2, f"{val:.2f}",
+                 va="center", ha="left", fontsize=9)
+
+    # Panel B: R² (mayor es mejor)
+    bars2 = ax2.barh(y_pos, df_sorted["R2"], color=colors, edgecolor="black", alpha=0.88, height=0.68)
+    ax2.set_xlabel("Coeficiente de Determinación ($R^2$) — mayor es mejor", fontsize=10)
+    ax2.set_title("(b) Varianza Explicada ($R^2$)", fontsize=11, fontweight="bold")
+    ax2.grid(axis="x", linestyle="--", alpha=0.4)
+    ax2.set_xlim(0, 1.08)
+
+    for bar, val in zip(bars2, df_sorted["R2"]):
+        ax2.text(val + 0.012, bar.get_y() + bar.get_height() / 2, f"{val:.4f}",
+                 va="center", ha="left", fontsize=9)
+
+    legend_handles = [
+        Patch(facecolor=PARADIGM_COLORS["ML"], edgecolor="black", label="Machine Learning (ML)"),
+        Patch(facecolor=PARADIGM_COLORS["Hybrid"], edgecolor="black", label="Híbrido (DL + ML)"),
+        Patch(facecolor=PARADIGM_COLORS["DL"], edgecolor="black", label="Deep Learning (DL)"),
+    ]
+    fig.legend(handles=legend_handles, loc="upper center", ncol=3, frameon=True, fontsize=10, bbox_to_anchor=(0.5, 1.02))
+    fig.tight_layout(rect=[0, 0, 1, 0.95])
+
+    file_out = out_path / "fig1_metrics_comparison.png"
+    fig.savefig(file_out, dpi=300, bbox_inches="tight")
+    if show:
+        plt.show()
+    plt.close(fig)
+    return file_out
+
+
+def _fig2_temporal_forecast(df: pd.DataFrame, preds_data, out_path: Path, show: bool) -> Path:
+    """Figura 2: Serie temporal Real vs Predicho en el conjunto de prueba (Top ML, Hybrid y Top DL)."""
+    y_test = preds_data["y_test"]
+    ts_test = pd.to_datetime(preds_data["ts_test"])
+
+    # Seleccionar el mejor modelo de cada paradigma para una gráfica limpia y legible
+    best_ml = df[df["Paradigm"] == "ML"].sort_values("RMSE").iloc[0]["Model"]
+    best_dl = df[df["Paradigm"] == "DL"].sort_values("RMSE").iloc[0]["Model"]
+    best_hyb = df[df["Paradigm"] == "Hybrid"].sort_values("RMSE").iloc[0]["Model"]
+
+    selected = [
+        (best_ml, "#1f77b4", "-"),
+        (best_hyb, "#2ca02c", "--"),
+        (best_dl, "#d62728", "-."),
+    ]
+
+    fig, ax = plt.subplots(figsize=(14, 5.2))
+    ax.plot(ts_test, y_test, label="Tráfico Real (Ground Truth)", color="black", linewidth=2.0, alpha=0.85, marker="o", markersize=3)
+
+    for model_name, color, ls in selected:
+        key = f"pred_{model_name}"
+        if key in preds_data:
+            row = df[df["Model"] == model_name].iloc[0]
+            label = f"{model_name} (RMSE={row['RMSE']:.2f}, $R^2$={row['R2']:.3f})"
+            ax.plot(ts_test, preds_data[key], label=label, color=color, linestyle=ls, linewidth=1.7, alpha=0.9)
+
+    ax.set_title("Predicción Horaria de Flujo Vehicular en Conjunto de Prueba (Test 15%)", fontsize=12, fontweight="bold")
+    ax.set_ylabel("Volumen Vehicular (vehículos / hora)", fontsize=10)
+    ax.set_xlabel("Fecha y Hora", fontsize=10)
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%d %b\n%H:%M"))
+    ax.grid(True, linestyle="--", alpha=0.4)
+    ax.legend(loc="upper right", fontsize=9.5, frameon=True)
+    fig.tight_layout()
+
+    file_out = out_path / "fig2_temporal_forecast.png"
+    fig.savefig(file_out, dpi=300, bbox_inches="tight")
+    if show:
+        plt.show()
+    plt.close(fig)
+    return file_out
+
+
+def _fig3_parity_scatter(df: pd.DataFrame, preds_data, out_path: Path, show: bool) -> Path:
+    """Figura 3: Gráficas de paridad (Real vs Predicho) para los 4 mejores modelos."""
+    y_test = preds_data["y_test"]
+    top4 = df.sort_values("RMSE").head(4)
+    max_val = max(y_test.max(), 1.0) * 1.05
+
+    fig, axes = plt.subplots(2, 2, figsize=(11, 10))
+    axes = axes.ravel()
+
+    for ax, (_, row) in zip(axes, top4.iterrows()):
+        m_name = row["Model"]
+        y_pred = preds_data[f"pred_{m_name}"]
+        color = PARADIGM_COLORS.get(row["Paradigm"], "#1f77b4")
+
+        ax.scatter(y_test, y_pred, color=color, alpha=0.65, edgecolors="k", linewidths=0.4, s=42)
+        ax.plot([0, max_val], [0, max_val], "k--", linewidth=1.3, label="Predicción Ideal ($y = x$)")
+
+        ax.set_xlim(0, max_val)
+        ax.set_ylim(0, max_val)
+        ax.set_xlabel("Flujo Real (veh/h)", fontsize=9.5)
+        ax.set_ylabel("Flujo Predicho (veh/h)", fontsize=9.5)
+        ax.set_title(f"{m_name} [{row['Paradigm']}]", fontsize=11, fontweight="bold")
+        ax.grid(True, linestyle="--", alpha=0.4)
+
+        stats_text = (
+            f"RMSE: {row['RMSE']:.2f}\n"
+            f"MAE:  {row['MAE']:.2f}\n"
+            f"$R^2$:   {row['R2']:.4f}\n"
+            f"r:    {row['Pearson_R']:.4f}"
+        )
+        ax.text(
+            0.05, 0.93, stats_text, transform=ax.transAxes, fontsize=9,
+            va="top", ha="left", family="monospace",
+            bbox=dict(boxstyle="round,pad=0.35", facecolor="white", edgecolor="gray", alpha=0.9),
+        )
+        ax.legend(loc="lower right", fontsize=8.5)
+
+    fig.suptitle("Análisis de Paridad y Correlación de Pearson — Top 4 Modelos", fontsize=13, fontweight="bold")
+    fig.tight_layout(rect=[0, 0, 1, 0.96])
+
+    file_out = out_path / "fig3_parity_scatter.png"
+    fig.savefig(file_out, dpi=300, bbox_inches="tight")
+    if show:
+        plt.show()
+    plt.close(fig)
+    return file_out
+
+
+def _fig4_residuals_boxplot(df: pd.DataFrame, preds_data, out_path: Path, show: bool) -> Path:
+    """Figura 4: Distribución de residuales (y_pred - y_test) por modelo ordenada por mediana de error."""
+    y_test = preds_data["y_test"]
+    df_sorted = df.sort_values("RMSE", ascending=True)
+
+    residuals_list = []
+    labels = []
+    colors = []
+
+    for _, row in df_sorted.iterrows():
+        m_name = row["Model"]
+        key = f"pred_{m_name}"
+        if key in preds_data:
+            residuals_list.append(preds_data[key] - y_test)
+            labels.append(m_name)
+            colors.append(PARADIGM_COLORS.get(row["Paradigm"], "#7f7f7f"))
+
+    fig, ax = plt.subplots(figsize=(13, 5.5))
+    bp = ax.boxplot(residuals_list, patch_artist=True, labels=labels, showfliers=True, widths=0.55)
+
+    for patch, color in zip(bp["boxes"], colors):
+        patch.set_facecolor(color)
+        patch.set_alpha(0.75)
+    for median in bp["medians"]:
+        median.set_color("black")
+        median.set_linewidth(1.8)
+
+    ax.axhline(0, color="red", linestyle="--", linewidth=1.2, label="Error Cero (Sin sesgo)")
+    ax.set_ylabel("Error de Predicción: $\\hat{y} - y$ (vehículos/hora)", fontsize=10)
+    ax.set_title("Distribución de Residuales por Modelo en el Conjunto de Prueba", fontsize=12, fontweight="bold")
+    plt.xticks(rotation=28, ha="right", fontsize=9.5)
+    ax.grid(axis="y", linestyle="--", alpha=0.4)
+    ax.legend(loc="upper left", fontsize=9.5)
+    fig.tight_layout()
+
+    file_out = out_path / "fig4_residuals_boxplot.png"
+    fig.savefig(file_out, dpi=300, bbox_inches="tight")
+    if show:
+        plt.show()
+    plt.close(fig)
+    return file_out
+
+
+def _fig5_pareto_efficiency(df: pd.DataFrame, out_path: Path, show: bool) -> Path:
+    """Figura 5: Compromiso Precisión (Test RMSE) vs Costo Computacional (Tiempo de Entrenamiento)."""
+    fig, ax = plt.subplots(figsize=(10.5, 6))
+
+    for _, row in df.iterrows():
+        color = PARADIGM_COLORS.get(row["Paradigm"], "#7f7f7f")
+        t_train = max(float(row["Train_Time_s"]), 1e-4)  # Evitar 0 en escala log
+        rmse = float(row["RMSE"])
+
+        ax.scatter(t_train, rmse, color=color, s=110, edgecolors="black", alpha=0.9, zorder=3)
+        ax.annotate(
+            row["Model"],
+            (t_train, rmse),
+            textcoords="offset points",
+            xytext=(6, 4),
+            fontsize=8.5,
+            fontweight="medium",
+        )
+
+    ax.set_xscale("log")
+    ax.set_xlabel("Tiempo de Entrenamiento en segundos (escala logarítmica)", fontsize=10.5)
+    ax.set_ylabel("Test RMSE (vehículos/hora) — menor es mejor", fontsize=10.5)
+    ax.set_title("Frontera de Eficiencia: Precisión vs. Tiempo de Entrenamiento", fontsize=12, fontweight="bold")
+    ax.grid(True, which="both", linestyle="--", alpha=0.4)
+
+    legend_handles = [
+        Line2D([0], [0], marker="o", color="w", markerfacecolor=PARADIGM_COLORS["ML"], markeredgecolor="k", markersize=9, label="Machine Learning (ML)"),
+        Line2D([0], [0], marker="o", color="w", markerfacecolor=PARADIGM_COLORS["Hybrid"], markeredgecolor="k", markersize=9, label="Híbrido (DL + ML)"),
+        Line2D([0], [0], marker="o", color="w", markerfacecolor=PARADIGM_COLORS["DL"], markeredgecolor="k", markersize=9, label="Deep Learning (DL)"),
+    ]
+    ax.legend(handles=legend_handles, loc="upper right", fontsize=9.5, frameon=True)
+    fig.tight_layout()
+
+    file_out = out_path / "fig5_pareto_efficiency.png"
+    fig.savefig(file_out, dpi=300, bbox_inches="tight")
+    if show:
+        plt.show()
+    plt.close(fig)
+    return file_out
+
+
+# ==============================================================================
+# FUNCIONES LEGACY DEL PROYECTO ORIGINAL (CONSERVADAS PARA COMPATIBILIDAD)
+# ==============================================================================
 
 def generate_report(data, _type=None):
-    """
-    Genera el reporte correspondiente según el parámetro _type.
-    _type puede ser: 'data_loader', 'regression', 'optimizer', 'ml_models', 'dl_model'.
-    """
-
-    if _type == 'data_loader':
+    """Genera el reporte correspondiente según el parámetro _type."""
+    if _type == "benchmark":
+        return generate_paper_figures(show=data.get("show", False))
+    if _type == "data_loader":
         plot_eda_summary(data["summary"])
         return
-
-    if _type == 'regression':
-        regression.plot_residuals(data["model"], data["save_path"])
-        regression.compare_models(data["features"], data["target"], k=data["k"], save_path=data["save_path"])
-        return
-
-    if _type == 'optimizer':
-        print("Plots from optimizer.py already saved.")
-        return
-
-    if _type == 'ml_models':
-        print("Plots from ml_models.py already saved.")
-        return
-
-    if _type == 'dl_model':
-        return
-
-    print("Tipo de reporte no reconocido. Usa uno de: data_loader, regression, optimizer, ml_models, dl_model.")
+    print("Tipo de reporte no reconocido. Usa: benchmark, data_loader.")
 
 
 def plot_eda_summary(summary):
-    # Save figures and statistics to the analysis directory
     analysis_dir = Path("report/figures")
     analysis_dir.mkdir(parents=True, exist_ok=True)
 
-    # Save descriptive statistics to JSON
     stats_file = analysis_dir / "descriptive_statistics.json"
     try:
-        with open(stats_file, 'w') as f:
-            json.dump(summary['describe'], f, indent=2, default=str)
+        with open(stats_file, "w") as f:
+            json.dump(summary["describe"], f, indent=2, default=str)
         print(f"Saved descriptive statistics to {stats_file}")
     except Exception as e:
         print(f"Failed to save descriptive statistics: {e}")
 
-    for name, fig in summary['plots'].items():
+    for name, fig in summary["plots"].items():
         try:
             fig.savefig(analysis_dir / f"{name}.png")
             print(f"Saved plot to {analysis_dir / f'{name}.png'}")
         except Exception:
-            # If the object is not a Figure, attempt to convert or skip
             try:
-                # some seaborn objects may expose .fig
                 fig.fig.savefig(analysis_dir / f"{name}.png")
                 print(f"Saved plot to {analysis_dir / f'{name}.png'}")
             except Exception:
                 print(f"Could not save plot {name}")
 
-def plot_learning_curves(metrics_history: dict[str, list[float]]) -> None:
-    """ Genera las gráficas de pérdida (Loss) y métrica (MAE) vs Época. """
-    assert isinstance(metrics_history, dict), "PRECONDICIÓN: El historial debe ser un diccionario."
 
-    epochs_axis = range(1, len(metrics_history['train_loss']) + 1)
+def plot_learning_curves(metrics_history: dict[str, list[float]]) -> None:
+    epochs_axis = range(1, len(metrics_history["train_loss"]) + 1)
     plt.figure(figsize=(14, 5))
 
-    # Gráfica 1: Pérdida (MSE)
     plt.subplot(1, 2, 1)
-    plt.plot(epochs_axis, metrics_history['train_loss'], label='Trainning (RMSE)')
-    plt.plot(epochs_axis, metrics_history['val_loss'], label='Validation (RMSE)')
-    plt.xlabel('Epoc')
-    plt.ylabel('Root Mean Squared Error')
-    plt.title('Loss-Curve vs Epoc')
+    plt.plot(epochs_axis, metrics_history["train_loss"], label="Training (RMSE)")
+    plt.plot(epochs_axis, metrics_history["val_loss"], label="Validation (RMSE)")
+    plt.xlabel("Epoch")
+    plt.ylabel("Root Mean Squared Error")
+    plt.title("Loss-Curve vs Epoch")
     plt.legend()
     plt.grid(True)
 
-    # Gráfica 2: MAE
     plt.subplot(1, 2, 2)
-    plt.plot(epochs_axis, metrics_history['train_mae'], label='Trainning (MAE)')
-    plt.plot(epochs_axis, metrics_history['val_mae'], label='Validation (MAE)')
-    plt.xlabel('Epoc')
-    plt.ylabel('Mean Absolute Error (Vehicles)')
-    plt.title('MAE vs Epoc')
+    plt.plot(epochs_axis, metrics_history["train_mae"], label="Training (MAE)")
+    plt.plot(epochs_axis, metrics_history["val_mae"], label="Validation (MAE)")
+    plt.xlabel("Epoch")
+    plt.ylabel("Mean Absolute Error (Vehicles)")
+    plt.title("MAE vs Epoch")
     plt.legend()
     plt.grid(True)
 
@@ -93,197 +338,19 @@ def plot_learning_curves(metrics_history: dict[str, list[float]]) -> None:
 
 
 def plot_actual_vs_predicted(actual_values: np.ndarray, predicted_values: np.ndarray) -> None:
-    """ Genera una gráfica de líneas comparando los valores reales vs los predichos en una secuencia temporal. """
-    assert len(actual_values) == len(predicted_values), "PRECONDICIÓN: Los arreglos deben tener el mismo tamaño."
-
     time_sequence = range(len(actual_values))
-
     plt.figure(figsize=(12, 6))
-    plt.plot(time_sequence, actual_values, label='Vehicular Traffic', color='blue', marker='o', markersize=4, linestyle='-')
-    plt.plot(time_sequence, predicted_values, label='Predicted Traffic', color='red', marker='x', markersize=4, linestyle='--')
-
-    plt.xlabel('Hourly Evaluated Sequence (Temporal Index)')
-    plt.ylabel('Vehicular Volume (vehicles per hour)')
-    plt.title('Real vs. Predicted (C5)')
+    plt.plot(time_sequence, actual_values, label="Vehicular Traffic", color="blue", marker="o", markersize=4, linestyle="-")
+    plt.plot(time_sequence, predicted_values, label="Predicted Traffic", color="red", marker="x", markersize=4, linestyle="--")
+    plt.xlabel("Hourly Evaluated Sequence (Temporal Index)")
+    plt.ylabel("Vehicular Volume (vehicles per hour)")
+    plt.title("Real vs. Predicted")
     plt.legend()
     plt.grid(True, alpha=0.5)
     plt.tight_layout()
     plt.show()
 
-def plot_residuals(model, save_path=None):
-    """Plot residuals vs predicted values with homoscedasticity analysis.
 
-    Left panel: scatter of residuals with ±1σ and ±2σ bands per
-    binned segment to visually assess heteroscedasticity.
-    Right panel: histogram of residuals overlaid with theoretical
-    normal curve.
-
-    Args:
-        model: Model dictionary returned by fit_regression.
-        save_path: Optional file path to save the figure (PNG, 150 dpi).
-
-    Returns:
-        matplotlib.figure.Figure: The generated figure.
-    """
-    predicted = model["y_hat"]
-    residuals = model["residuals"]
-
-    fig, (ax_scatter, ax_hist) = plt.subplots(1, 2, figsize=(14, 5))
-
-    # --- Left panel: residuals vs predicted ---
-    ax_scatter.scatter(
-        predicted, residuals,
-        alpha=0.5, edgecolors="k", linewidths=0.3,
-    )
-    ax_scatter.axhline(0, color="red", linestyle="--", linewidth=1)
-
-    # Binned standard deviation bands for homoscedasticity check
-    num_bins = 8
-    bin_edges = np.linspace(predicted.min(), predicted.max(), num_bins + 1)
-    bin_centers = []
-    bin_std_devs = []
-
-    for bin_idx in range(num_bins):
-        mask = (predicted >= bin_edges[bin_idx]) & (predicted < bin_edges[bin_idx + 1])
-        if mask.sum() > 2:
-            center = (bin_edges[bin_idx] + bin_edges[bin_idx + 1]) / 2
-            std_dev = np.std(residuals[mask])
-            bin_centers.append(center)
-            bin_std_devs.append(std_dev)
-
-    if bin_centers:
-        lower_1s = [-s for s in bin_std_devs]
-        upper_1s = bin_std_devs
-        lower_2s = [-2 * s for s in bin_std_devs]
-        upper_2s = [2 * s for s in bin_std_devs]
-
-        ax_scatter.fill_between(
-            bin_centers, lower_1s, upper_1s,
-            alpha=0.15, color="orange", label="±1σ per segment",
-        )
-        ax_scatter.fill_between(
-            bin_centers, lower_2s, upper_2s,
-            alpha=0.08, color="orange", label="±2σ per segment",
-        )
-
-    ax_scatter.set_xlabel("Predicted values (ŷ)")
-    ax_scatter.set_ylabel("Residuals (y − ŷ)")
-    ax_scatter.set_title(f"Residuals vs Predicted — degree {model['degree']}")
-    ax_scatter.legend(fontsize=8)
-
-    # --- Right panel: residual distribution ---
-    ax_hist.hist(residuals, bins=25, edgecolor="k", alpha=0.7, density=True)
-
-    residual_mean = np.mean(residuals)
-    residual_std = np.std(residuals)
-    x_range = np.linspace(residuals.min(), residuals.max(), 100)
-    normal_curve = (
-        (1 / (residual_std * np.sqrt(2 * np.pi)))
-        * np.exp(-0.5 * ((x_range - residual_mean) / residual_std) ** 2)
-    )
-    ax_hist.plot(x_range, normal_curve, "r-", linewidth=2, label="Theoretical normal")
-
-    ax_hist.set_xlabel("Residuals")
-    ax_hist.set_ylabel("Density")
-    ax_hist.set_title("Residual distribution")
-    ax_hist.legend(fontsize=8)
-
-    plt.tight_layout()
-
-    if save_path:
-        fig.savefig(save_path, dpi=150, bbox_inches="tight")
-        print(f"Figure saved to {save_path}")
-
-    plt.show()
-    return fig
-
-def compare_models(features, target, k=5, save_path=None):
-    """Compare linear, quadratic, and cubic regression models.
-
-    Prints a summary table with training and cross-validation metrics,
-    and generates a side-by-side residual plot for each degree.
-
-    Args:
-        features: ndarray of shape (n,) or (n, p).
-        target: ndarray of shape (n,).
-        k: Number of cross-validation folds (default 5).
-        save_path: Optional file path to save the comparison figure.
-
-    Returns:
-        list[dict]: One dict per degree with keys:
-            'degree', 'label', 'r2_train', 'rmse_train',
-            'r2_cv', 'rmse_cv', 'std_rmse_cv', 'model', 'cv'.
-    """
-    features = np.asarray(features, dtype=float)
-    target = np.asarray(target, dtype=float)
-
-    assert len(features) > 0, "Dataset must not be empty"
-
-    degree_labels = {
-        1: "Linear (degree 1)",
-        2: "Quadratic (degree 2)",
-        3: "Cubic (degree 3)",
-    }
-
-    header = (
-        f"\n{'Model':<25} {'R² train':>10} {'RMSE train':>12} "
-        f"{'R² CV':>10} {'RMSE CV':>12} {'σ RMSE CV':>12}"
-    )
-    print(header)
-    print("─" * 83)
-
-    comparison_results = []
-
-    for degree in (1, 2, 3):
-        model = fit_regression(features, target, degree=degree)
-        cv_results = cross_validate(degree, features, target, k=k)
-
-        row = {
-            "degree": degree,
-            "label": degree_labels[degree],
-            "r2_train": model["r2"],
-            "rmse_train": model["rmse"],
-            "r2_cv": cv_results["mean_r2"],
-            "rmse_cv": cv_results["mean_rmse"],
-            "std_rmse_cv": cv_results["std_rmse"],
-            "model": model,
-            "cv": cv_results,
-        }
-        comparison_results.append(row)
-
-        print(
-            f"{degree_labels[degree]:<25} "
-            f"{model['r2']:>10.4f} {model['rmse']:>12.2f} "
-            f"{cv_results['mean_r2']:>10.4f} {cv_results['mean_rmse']:>12.2f} "
-            f"{cv_results['std_rmse']:>12.2f}"
-        )
-
-    # --- Side-by-side residual plots ---
-    fig, axes = plt.subplots(1, 3, figsize=(18, 5))
-
-    for idx, row in enumerate(comparison_results):
-        ax = axes[idx]
-        trained_model = row["model"]
-
-        ax.scatter(
-            trained_model["y_hat"], trained_model["residuals"],
-            alpha=0.5, edgecolors="k", linewidths=0.3,
-        )
-        ax.axhline(0, color="red", linestyle="--")
-        ax.set_xlabel("Predicted")
-        ax.set_ylabel("Residuals")
-        ax.set_title(
-            f"{row['label']}\n"
-            f"R²={trained_model['r2']:.3f}  RMSE={trained_model['rmse']:.1f}"
-        )
-
-    plt.suptitle("Residual comparison by polynomial degree", fontsize=13)
-    plt.tight_layout()
-
-    if save_path:
-        fig.savefig(save_path, dpi=150, bbox_inches="tight")
-        print(f"\nFigure saved to {save_path}")
-
-    plt.show()
-    return comparison_results
-
+if __name__ == "__main__":
+    # Ejecución directa sobre los últimos resultados guardados por benchmark.py
+    generate_paper_figures(show=False)

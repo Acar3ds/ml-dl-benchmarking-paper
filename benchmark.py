@@ -8,6 +8,7 @@ from src import data_loader
 from src.benchmark_utils import set_global_seed, prepare_traffic_dataset
 from src.ml_models import run_ml_benchmark
 from src.dl_model import run_dl_benchmark
+from src.viz import generate_paper_figures
 
 RESULTS_DIR = "results"
 METRICS_DIR = os.path.join(RESULTS_DIR, "metrics")
@@ -25,7 +26,7 @@ def main():
 
     # 1. Cargar y limpiar datos
     df = data_loader.load_data()
-    df = data_loader.clean_data(df)
+    df = data_loader.clean_data(df, drop_weekends=False)
 
     # 2. Preparar dataset unificado (Todos los días de la semana, corte 70/15/15)
     dataset = prepare_traffic_dataset(df, weekdays_only=False, train_ratio=0.70, val_ratio=0.15)
@@ -63,6 +64,8 @@ def main():
     print("============================================================")
     print(df_all.to_string(index=False))
     print(f"\nArchivos guardados en:\n - {latest_path}\n - {os.path.join(PREDS_DIR, 'latest_predictions.npz')}")
+    
+    generate_paper_figures(metrics_csv=latest_path, preds_npz=os.path.join(PREDS_DIR, "latest_predictions.npz"), show=False)
 
 
 if __name__ == "__main__":
