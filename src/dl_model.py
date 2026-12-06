@@ -1,241 +1,296 @@
-"""
-Módulo C5 - Deep Learning (dl_model.py)
-Contiene la implementación de la red neuronal (MLP) en PyTorch para datos tabulares,
-incluyendo Batch Normalization, Dropout, transformaciones cíclicas temporales,
-y gráficas comparativas de resultados.
-"""
-
+# src/dl_model.py
+import copy
+import time
+import numpy as np
+import pandas as pd
 import torch
 import torch.nn as nn
-import torch.optim as optim
-from torch.utils.data import DataLoader, TensorDataset, random_split
-import matplotlib.pyplot as plt
-import pandas as pd
-import numpy as np
-from typing import Tuple, Dict, List
+from torch.utils.data import DataLoader, TensorDataset
+from sklearn.preprocessing import StandardScaler
+from sklearn.ensemble import RandomForestRegressor
 
-class TrafficPredictionMLP(nn.Module):
-    """
-    Multilayer Perceptron (MLP) para predecir el flujo vehicular a partir de datos tabulares.
-    """
-    def __init__(self, input_features: int, hidden_neurons: int = 64, dropout_prob: float = 0.2):
-        """
-        Inicializa la red neuronal con las capas requeridas.
+from src.benchmark_utils import calcular_metricas_regresion, create_sequences, SEED
 
-        Args:
-            input_features (int): Número de características (features) de entrada.
-            hidden_neurons (int, opcional): Número de neuronas en la capa oculta principal. Por defecto 64.
-            dropout_prob (float, opcional): Probabilidad de Dropout para regularización. Por defecto 0.2.
-        """
-        super(TrafficPredictionMLP, self).__init__()
 
-        assert isinstance(input_features, int) and input_features > 0, "PRECONDICIÓN: input_features debe ser entero > 0"
-        assert isinstance(hidden_neurons, int) and hidden_neurons > 0, "PRECONDICIÓN: hidden_neurons debe ser entero > 0"
-        assert 0.0 <= dropout_prob < 1.0, "PRECONDICIÓN: dropout_prob debe estar entre 0 y 1"
+# ==============================================================================
+# ARQUITECTURAS DE DEEP LEARNING
+# ==============================================================================
 
-        self.network = nn.Sequential(
-            nn.Linear(input_features, hidden_neurons),
-            nn.BatchNorm1d(hidden_neurons),
+class TrafficMLP(nn.Module):
+    """MLP Tabular: Dense(128) -> Dense(64) -> Dense(32) -> Dense(1)."""
+    def __init__(self, input_features: int, dropout: float = 0.2):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(input_features, 128),
+            nn.BatchNorm1d(128),
             nn.ReLU(),
-            nn.Dropout(dropout_prob),
-            nn.Linear(hidden_neurons, hidden_neurons // 2),
-            nn.BatchNorm1d(hidden_neurons // 2),
+            nn.Dropout(dropout),
+            nn.Linear(128, 64),
+            nn.BatchNorm1d(64),
             nn.ReLU(),
-            nn.Dropout(dropout_prob),
-            nn.Linear(hidden_neurons // 2, 1)
+            nn.Dropout(dropout),
+            nn.Linear(64, 32),
+            nn.ReLU(),
+            nn.Linear(32, 1),
         )
 
-    def forward(self, input_tensor: torch.Tensor) -> torch.Tensor:
-        """ Paso hacia adelante de la red neuronal. """
-        assert isinstance(input_tensor, torch.Tensor), "PRECONDICIÓN: La entrada debe ser un tensor de PyTorch."
-        return self.network(input_tensor)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
 
 
-def train_deep_learning_model(
-    neural_model: nn.Module,
+class TrafficLSTM(nn.Module):
+    """LSTM / BiLSTM Secuencial: LSTM(64) -> Dropout(0.2) -> (Bi)LSTM(32) -> Dense(16) -> Dense(1)."""
+    def __init__(self, input_features: int, bidirectional: bool = False, dropout: float = 0.2):
+        super().__init__()
+        self.lstm1 = nn.LSTM(input_features, 64, batch_first=True)
+        self.drop = nn.Dropout(dropout)
+        self.lstm2 = nn.LSTM(64, 32, batch_first=True, bidirectional=bidirectional)
+        out_dim = 64 if bidirectional else 32
+        self.fc = nn.Sequential(
+            nn.Linear(out_dim, 16),
+            nn.ReLU(),
+            nn.Linear(16, 1),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out, _ = self.lstm1(x)
+        out = self.drop(out)
+        out, _ = self.lstm2(out)
+        last_step = out[:, -1, :]  # Último paso temporal de la ventana
+        return self.fc(last_step)
+
+
+def count_parameters(model: nn.Module) -> int:
+    return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+
+# ==============================================================================
+# ENTRENAMIENTO CON EARLY STOPPING
+# ==============================================================================
+
+def _train_torch_model(
+    model: nn.Module,
     train_loader: DataLoader,
-    validation_loader: DataLoader,
-    total_epochs: int = 50,
-    learning_rate: float = 0.001
-) -> Tuple[nn.Module, Dict[str, List[float]]]:
-    """ Ciclo de entrenamiento del modelo de Deep Learning. """
-    assert isinstance(total_epochs, int) and total_epochs > 0, "PRECONDICIÓN: total_epochs debe ser mayor a 0."
-    assert isinstance(learning_rate, float) and learning_rate > 0.0, "PRECONDICIÓN: learning_rate debe ser positivo."
-    assert train_loader is not None and validation_loader is not None, "PRECONDICIÓN: Los cargadores no pueden ser nulos."
+    val_loader: DataLoader,
+    epochs: int = 120,
+    lr: float = 0.001,
+    patience: int = 10,
+    device: torch.device = torch.device("cpu"),
+) -> tuple[nn.Module, dict]:
+    model.to(device)
+    criterion = nn.MSELoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
 
-    loss_function = nn.MSELoss()
-    optimizer = optim.Adam(neural_model.parameters(), lr=learning_rate)
+    best_val_loss = float("inf")
+    best_weights = copy.deepcopy(model.state_dict())
+    wait = 0
+    history = {"train_loss": [], "val_loss": []}
 
-    training_history = {
-        'train_loss': [], 'val_loss': [],
-        'train_mae': [], 'val_mae': []
-    }
-
-    for epoch in range(total_epochs):
-        # --- Fase de Entrenamiento ---
-        neural_model.train()
-        cumulative_train_loss = 0.0
-        cumulative_train_mae = 0.0
-
-        for batch_features, batch_targets in train_loader:
+    for epoch in range(epochs):
+        model.train()
+        train_loss = 0.0
+        for bx, by in train_loader:
+            bx, by = bx.to(device), by.to(device)
             optimizer.zero_grad()
-            predictions = neural_model(batch_features)
-            loss = loss_function(predictions, batch_targets)
+            pred = model(bx)
+            loss = criterion(pred, by)
             loss.backward()
             optimizer.step()
+            train_loss += loss.item() * bx.size(0)
+        train_loss /= len(train_loader.dataset)
 
-            cumulative_train_loss += loss.item() * batch_features.size(0)
-            cumulative_train_mae += torch.abs(predictions - batch_targets).sum().item()
-
-        epoch_train_loss = np.sqrt(cumulative_train_loss / len(train_loader.dataset))
-        epoch_train_mae = cumulative_train_mae / len(train_loader.dataset)
-
-        # --- Fase de Validación ---
-        neural_model.eval()
-        cumulative_val_loss = 0.0
-        cumulative_val_mae = 0.0
-
+        model.eval()
+        val_loss = 0.0
         with torch.no_grad():
-            for val_features, val_targets in validation_loader:
-                val_predictions = neural_model(val_features)
-                val_loss = loss_function(val_predictions, val_targets)
+            for vx, vy in val_loader:
+                vx, vy = vx.to(device), vy.to(device)
+                vpred = model(vx)
+                val_loss += criterion(vpred, vy).item() * vx.size(0)
+        val_loss /= len(val_loader.dataset)
 
-                cumulative_val_loss += val_loss.item() * val_features.size(0)
-                cumulative_val_mae += torch.abs(val_predictions - val_targets).sum().item()
+        history["train_loss"].append(train_loss)
+        history["val_loss"].append(val_loss)
 
-        epoch_val_loss = np.sqrt(cumulative_val_loss / len(validation_loader.dataset))
-        epoch_val_mae = cumulative_val_mae / len(validation_loader.dataset)
+        if val_loss < best_val_loss - 1e-5:
+            best_val_loss = val_loss
+            best_weights = copy.deepcopy(model.state_dict())
+            wait = 0
+        else:
+            wait += 1
+            if wait >= patience:
+                break
 
-        # Registrar métricas
-        training_history['train_loss'].append(epoch_train_loss)
-        training_history['val_loss'].append(epoch_val_loss)
-        training_history['train_mae'].append(epoch_train_mae)
-        training_history['val_mae'].append(epoch_val_mae)
-
-    return neural_model, training_history
-
-
-def plot_learning_curves(metrics_history: Dict[str, List[float]]) -> None:
-    """ Genera las gráficas de pérdida (Loss) y métrica (MAE) vs Época. """
-    assert isinstance(metrics_history, dict), "PRECONDICIÓN: El historial debe ser un diccionario."
-
-    epochs_axis = range(1, len(metrics_history['train_loss']) + 1)
-    plt.figure(figsize=(14, 5))
-
-    # Gráfica 1: Pérdida (MSE)
-    plt.subplot(1, 2, 1)
-    plt.plot(epochs_axis, metrics_history['train_loss'], label='Trainning (RMSE)')
-    plt.plot(epochs_axis, metrics_history['val_loss'], label='Validation (RMSE)')
-    plt.xlabel('Epoc')
-    plt.ylabel('Root Mean Squared Error')
-    plt.title('Loss-Curve vs Epoc')
-    plt.legend()
-    plt.grid(True)
-
-    # Gráfica 2: MAE
-    plt.subplot(1, 2, 2)
-    plt.plot(epochs_axis, metrics_history['train_mae'], label='Trainning (MAE)')
-    plt.plot(epochs_axis, metrics_history['val_mae'], label='Validation (MAE)')
-    plt.xlabel('Epoc')
-    plt.ylabel('Mean Absolute Error (Vehicles)')
-    plt.title('MAE vs Epoc')
-    plt.legend()
-    plt.grid(True)
-
-    plt.tight_layout()
-    plt.show()
+    model.load_state_dict(best_weights)
+    return model, history
 
 
-def plot_actual_vs_predicted(actual_values: np.ndarray, predicted_values: np.ndarray) -> None:
-    """ Genera una gráfica de líneas comparando los valores reales vs los predichos en una secuencia temporal. """
-    assert len(actual_values) == len(predicted_values), "PRECONDICIÓN: Los arreglos deben tener el mismo tamaño."
-
-    time_sequence = range(len(actual_values))
-
-    plt.figure(figsize=(12, 6))
-    plt.plot(time_sequence, actual_values, label='Vehicular Traffic', color='blue', marker='o', markersize=4, linestyle='-')
-    plt.plot(time_sequence, predicted_values, label='Predicted Traffic', color='red', marker='x', markersize=4, linestyle='--')
-
-    plt.xlabel('Hourly Evaluated Sequence (Temporal Index)')
-    plt.ylabel('Vehicular Volume (vehicles per hour)')
-    plt.title('Real vs. Predicted (C5)')
-    plt.legend()
-    plt.grid(True, alpha=0.5)
-    plt.tight_layout()
-    plt.show()
-
-
-# ==============================================================================
-# EJECUCIÓN DEL PIPELINE C5
-# ==============================================================================
-def pipeline_execution(df):
-    print("Cargando y preparando el set de datos...")
-
-    # 1. Cargar datos
-    dataframe = df.copy()
-
-    # Agrupar vehículos por fecha, hora y tipo de día para saber cuántos pasaron por hora
-    traffic_summary = dataframe.groupby(['date', 'hour', 'weekday_number']).size().reset_index(name='traffic_volume')
-
-    # Ordenar cronológicamente para que la gráfica comparativa tenga sentido temporal
-    traffic_summary = traffic_summary.sort_values(by=['date', 'hour']).reset_index(drop=True)
-
-    # 2. Preparar Tensores para PyTorch e Ingeniería de Características (Transformaciones Cíclicas)
-    # Para la hora (0 a 23 -> divisor 24)
-    traffic_summary['hour_sin'] = np.sin(2 * np.pi * traffic_summary['hour'] / 24)
-    traffic_summary['hour_cos'] = np.cos(2 * np.pi * traffic_summary['hour'] / 24)
-
-    # Para el día de la semana (0 a 6 -> divisor 7)
-    traffic_summary['weekday_sin'] = np.sin(2 * np.pi * traffic_summary['weekday_number'] / 7)
-    traffic_summary['weekday_cos'] = np.cos(2 * np.pi * traffic_summary['weekday_number'] / 7)
-
-    # Actualizamos el vector de características con las 4 variables cíclicas
-    features = traffic_summary[['hour_sin', 'hour_cos', 'weekday_sin', 'weekday_cos']].values.astype(np.float32)
-    targets = traffic_summary['traffic_volume'].values.astype(np.float32).reshape(-1, 1)
-
-    features_tensor = torch.tensor(features)
-    targets_tensor = torch.tensor(targets)
-
-    # 3. Creación de DataLoaders (Partición 80% Entreno / 20% Validación)
-    full_dataset = TensorDataset(features_tensor, targets_tensor)
-    train_size = int(0.8 * len(full_dataset))
-    val_size = len(full_dataset) - train_size
-
-    train_dataset, val_dataset = random_split(full_dataset, [train_size, val_size])
-
-    train_dl = DataLoader(train_dataset, batch_size=32, shuffle=True)
-    val_dl = DataLoader(val_dataset, batch_size=32, shuffle=False)
-
-    # 4. Inicializar y Entrenar la Red
-    print("Iniciando entrenamiento del MLP...")
-    # input_features ajustado a 4 para recibir hour_sin, hour_cos, weekday_sin, weekday_cos
-    model_c5 = TrafficPredictionMLP(input_features=4, hidden_neurons=64, dropout_prob=0.1)
-    trained_model, history = train_deep_learning_model(model_c5, train_dl, val_dl, total_epochs=100, learning_rate=0.01)
-
-    # 5. Visualizar Curvas de Aprendizaje
-    print("Generando curvas de validación (Cierra la ventana de la gráfica para continuar)...")
-    plot_learning_curves(history)
-
-    # 6. Generar Gráfica Comparativa (Real vs Predicho)
-    print("\nGenerando gráfica comparativa temporal...")
-    trained_model.eval()
-
-    # Tomar las últimas 100 secuencias para visualización
-    sequence_length = min(100, len(features_tensor))
-    recent_features = features_tensor[-sequence_length:]
-    actual_traffic_volumes = targets_tensor[-sequence_length:].numpy().flatten()
-
+def _predict_torch(model: nn.Module, X_tensor: torch.Tensor, scaler_y: StandardScaler, device: torch.device) -> np.ndarray:
+    model.eval()
     with torch.no_grad():
-        predicted_traffic_volumes = trained_model(recent_features).numpy().flatten()
-        # Evitar predicciones físicas imposibles (negativas)
-        predicted_traffic_volumes = np.maximum(0, predicted_traffic_volumes)
+        preds_scaled = model(X_tensor.to(device)).cpu().numpy()
+    preds = scaler_y.inverse_transform(preds_scaled).ravel()
+    return np.clip(preds, 0, None)
 
-    # Llamar a la función que grafica la comparativa
-    plot_actual_vs_predicted(actual_traffic_volumes, predicted_traffic_volumes)
 
-    print("Ejecución del módulo C5 completada exitosamente.")
+# ==============================================================================
+# PIPELINE DE BENCHMARKING DL
+# ==============================================================================
 
-    return history, actual_traffic_volumes, predicted_traffic_volumes
+def run_dl_benchmark(dataset: dict, seq_length: int = 12) -> tuple[pd.DataFrame, dict, dict]:
+    """
+    Entrena y evalúa MLP, LSTM, BiLSTM e Híbrido LSTM+RF sobre el split 70/15/15.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"[DL] Usando dispositivo: {device}")
 
-if __name__ == '__main__':
-    pipeline_execution()
+    # Escaladores ajustados EXCLUSIVAMENTE en Train para evitar data leakage
+    scaler_x = StandardScaler()
+    scaler_y = StandardScaler()
+
+    X_tr = scaler_x.fit_transform(dataset["X_train"])
+    X_va = scaler_x.transform(dataset["X_val"])
+    X_te = scaler_x.transform(dataset["X_test"])
+
+    y_tr = scaler_y.fit_transform(dataset["y_train"].reshape(-1, 1))
+    y_va = scaler_y.transform(dataset["y_val"].reshape(-1, 1))
+
+    y_val_orig = dataset["y_val"]
+    y_test_orig = dataset["y_test"]
+
+    results = []
+    predictions = {}
+    histories = {}
+
+    # ------------------------------------------------------------------
+    # 1. MLP Tabular (128 -> 64 -> 32)
+    # ------------------------------------------------------------------
+    print("[DL] Entrenando MLP (128-64-32)...")
+    train_ds_mlp = TensorDataset(torch.tensor(X_tr, dtype=torch.float32), torch.tensor(y_tr, dtype=torch.float32))
+    val_ds_mlp = TensorDataset(torch.tensor(X_va, dtype=torch.float32), torch.tensor(y_va, dtype=torch.float32))
+    train_dl_mlp = DataLoader(train_ds_mlp, batch_size=32, shuffle=True)
+    val_dl_mlp = DataLoader(val_ds_mlp, batch_size=32, shuffle=False)
+
+    mlp = TrafficMLP(input_features=X_tr.shape[1], dropout=0.2)
+    t0 = time.perf_counter()
+    mlp, hist_mlp = _train_torch_model(mlp, train_dl_mlp, val_dl_mlp, epochs=120, lr=0.001, patience=10, device=device)
+    train_time_mlp = time.perf_counter() - t0
+
+    X_te_tensor = torch.tensor(X_te, dtype=torch.float32)
+    t_inf0 = time.perf_counter()
+    pred_test_mlp = _predict_torch(mlp, X_te_tensor, scaler_y, device)
+    inf_ms_mlp = ((time.perf_counter() - t_inf0) / len(X_te)) * 1000
+
+    pred_val_mlp = _predict_torch(mlp, torch.tensor(X_va, dtype=torch.float32), scaler_y, device)
+    val_m = calcular_metricas_regresion(y_val_orig, pred_val_mlp)
+    test_m = calcular_metricas_regresion(y_test_orig, pred_test_mlp)
+
+    predictions["MLP (128-64-32)"] = pred_test_mlp
+    histories["MLP (128-64-32)"] = hist_mlp
+    results.append({
+        "Paradigm": "DL",
+        "Model": "MLP (128-64-32)",
+        "Val_RMSE": val_m["RMSE"],
+        **test_m,
+        "Train_Time_s": round(train_time_mlp, 4),
+        "Inf_ms_sample": round(inf_ms_mlp, 4),
+        "Num_Params": count_parameters(mlp),
+    })
+    print(f"     -> Test RMSE: {test_m['RMSE']} | R2: {test_m['R2']} | MAPE: {test_m['MAPE (%)']}%")
+
+    # ------------------------------------------------------------------
+    # Preparar secuencias 3D para LSTM, BiLSTM e Híbrido
+    # (Se toma el contexto previo de seq_length pasos para predecir cada punto de Val/Test)
+    # ------------------------------------------------------------------
+    X_all_scaled = np.vstack([X_tr, X_va, X_te])
+    y_all_scaled = np.vstack([y_tr, y_va, scaler_y.transform(y_test_orig.reshape(-1, 1))])
+
+    n_tr, n_va = len(X_tr), len(X_va)
+
+    X_seq_tr, y_seq_tr = create_sequences(X_tr, y_tr, seq_length=seq_length)
+    X_seq_va, _ = create_sequences(X_all_scaled[n_tr - seq_length : n_tr + n_va], y_all_scaled[n_tr - seq_length : n_tr + n_va], seq_length=seq_length)
+    X_seq_te, _ = create_sequences(X_all_scaled[n_tr + n_va - seq_length :], y_all_scaled[n_tr + n_va - seq_length :], seq_length=seq_length)
+
+    train_dl_seq = DataLoader(
+        TensorDataset(torch.tensor(X_seq_tr), torch.tensor(y_seq_tr)),
+        batch_size=32, shuffle=True
+    )
+    val_dl_seq = DataLoader(
+        TensorDataset(torch.tensor(X_seq_va), torch.tensor(y_va)),
+        batch_size=32, shuffle=False
+    )
+
+    trained_lstm_for_hybrid = None
+
+    for model_name, is_bi in [("LSTM (64-32)", False), ("BiLSTM (64-32)", True)]:
+        print(f"[DL] Entrenando {model_name} (seq_len={seq_length})...")
+        net = TrafficLSTM(input_features=X_tr.shape[1], bidirectional=is_bi, dropout=0.2)
+        t0 = time.perf_counter()
+        net, hist = _train_torch_model(net, train_dl_seq, val_dl_seq, epochs=120, lr=0.001, patience=10, device=device)
+        t_train = time.perf_counter() - t0
+
+        X_seq_te_t = torch.tensor(X_seq_te)
+        t_inf0 = time.perf_counter()
+        pred_te = _predict_torch(net, X_seq_te_t, scaler_y, device)
+        inf_ms = ((time.perf_counter() - t_inf0) / len(X_seq_te)) * 1000
+
+        pred_va = _predict_torch(net, torch.tensor(X_seq_va), scaler_y, device)
+        val_m = calcular_metricas_regresion(y_val_orig, pred_va)
+        test_m = calcular_metricas_regresion(y_test_orig, pred_te)
+
+        predictions[model_name] = pred_te
+        histories[model_name] = hist
+        results.append({
+            "Paradigm": "DL",
+            "Model": model_name,
+            "Val_RMSE": val_m["RMSE"],
+            **test_m,
+            "Train_Time_s": round(t_train, 4),
+            "Inf_ms_sample": round(inf_ms, 4),
+            "Num_Params": count_parameters(net),
+        })
+        print(f"     -> Test RMSE: {test_m['RMSE']} | R2: {test_m['R2']} | MAPE: {test_m['MAPE (%)']}%")
+
+        if not is_bi:
+            trained_lstm_for_hybrid = net
+
+    # ------------------------------------------------------------------
+    # 3. Modelo Híbrido LSTM + Random Forest (TPC-LSTM-RF adaptado a regresión)
+    # ------------------------------------------------------------------
+    print("[DL/ML] Entrenando Híbrido LSTM + Random Forest...")
+    t0 = time.perf_counter()
+    # Predicciones de la LSTM sobre train (alineadas desde seq_length), val y test
+    lstm_pred_tr = _predict_torch(trained_lstm_for_hybrid, torch.tensor(X_seq_tr), scaler_y, device).reshape(-1, 1)
+    lstm_pred_va = _predict_torch(trained_lstm_for_hybrid, torch.tensor(X_seq_va), scaler_y, device).reshape(-1, 1)
+    lstm_pred_te = predictions["LSTM (64-32)"].reshape(-1, 1)
+
+    # Concatenar tendencia temporal (LSTM) + features tabulares/cíclicas
+    X_hyb_tr = np.hstack([X_tr[seq_length:], lstm_pred_tr])
+    y_hyb_tr = dataset["y_train"][seq_length:]
+    X_hyb_va = np.hstack([X_va, lstm_pred_va])
+    X_hyb_te = np.hstack([X_te, lstm_pred_te])
+
+    rf_hybrid = RandomForestRegressor(n_estimators=200, max_depth=12, random_state=SEED, n_jobs=-1)
+    rf_hybrid.fit(X_hyb_tr, y_hyb_tr)
+    t_train_hyb = time.perf_counter() - t0
+
+    t_inf0 = time.perf_counter()
+    pred_te_hyb = np.clip(rf_hybrid.predict(X_hyb_te), 0, None)
+    inf_ms_hyb = ((time.perf_counter() - t_inf0) / len(X_hyb_te)) * 1000
+
+    pred_va_hyb = np.clip(rf_hybrid.predict(X_hyb_va), 0, None)
+    val_m = calcular_metricas_regresion(y_val_orig, pred_va_hyb)
+    test_m = calcular_metricas_regresion(y_test_orig, pred_te_hyb)
+
+    predictions["Hybrid LSTM-RF"] = pred_te_hyb
+    results.append({
+        "Paradigm": "Hybrid",
+        "Model": "Hybrid LSTM-RF",
+        "Val_RMSE": val_m["RMSE"],
+        **test_m,
+        "Train_Time_s": round(t_train_hyb, 4),
+        "Inf_ms_sample": round(inf_ms_hyb, 4),
+        "Num_Params": f"{count_parameters(trained_lstm_for_hybrid)} + RF(200)",
+    })
+    print(f"     -> Test RMSE: {test_m['RMSE']} | R2: {test_m['R2']} | MAPE: {test_m['MAPE (%)']}%")
+
+    return pd.DataFrame(results), predictions, histories
