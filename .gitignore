@@ -1,3 +1,68 @@
-results/checkpoints/*
-results/predictions/*
+# ==========================================
+# Entornos Virtuales y Dependencias
+# ==========================================
 .venv/
+venv/
+env/
+ENV/
+
+# ==========================================
+# Caché y Compilados de Python
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# ==========================================
+# Datos Crudos y Cachés Pesados
+# ==========================================
+# Evita subir los 74,324 archivos JSON individuales (113 MB)
+data/raw/
+*.json
+
+# Opcional: descomenta si tampoco deseas versionar los archivos Parquet
+# data/processed/*.parquet
+
+# ==========================================
+# Artefactos Pesados de Resultados (Opcional)
+# ==========================================
+# Las predicciones .npz suelen regenerarse rápido con benchmark.py;
+# puedes ignorarlas y conservar solo los CSV de métricas y las figuras PNG.
+results/predictions/*.npz
+
+# ==========================================
+# IDEs, Editores y Sistema Operativo
+# ==========================================
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ==========================================
+# Jupyter / Pytest / Logs
+# ==========================================
+.ipynb_checkpoints/
+.pytest_cache/
+.coverage
+htmlcov/
+*.log
